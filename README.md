@@ -9,9 +9,9 @@ Botón para Waybar (Hyprland) que abre un panel con el estado del equipo: CPU, G
 ![Hyprland](https://img.shields.io/badge/Hyprland-Wayland-5E81AC?logo=hyprland&logoColor=white)
 ![Licencia MIT](https://img.shields.io/badge/Licencia-MIT-5E81AC)
 
-<img src="docs/images/panel.png" alt="Botón «Sistema» en la barra de Waybar">
+<p><img src="docs/images/popup.png" alt="Panel con el uso y la temperatura de CPU y GPU, la memoria, los discos y la red" width="330"></p>
 
-<img src="docs/images/popup.png" alt="Panel con el uso y la temperatura de CPU y GPU, la memoria, los discos y la red" width="330">
+<p><img src="docs/images/panel.png" alt="Botón «Sistema» en la barra de Waybar"></p>
 
 </div>
 
