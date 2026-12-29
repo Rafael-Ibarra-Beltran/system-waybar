@@ -1,0 +1,69 @@
+#!/usr/bin/env python3
+"""Módulo de Waybar con el estado del equipo: un botón que cambia de color si algo va alto.
+
+Waybar lo ejecuta de forma continua (exec sin interval) y lee una línea JSON cada vez que
+cambia algo. El tooltip resume CPU, GPU y RAM; el clic abre system-popup. Con --once imprime una línea y termina.
+"""
+
+import html
+import json
+import os
+import sys
+import time
+
+from system_stats import GIB, Sampler, level
+
+INTERVAL = 2       # segundos entre lecturas
+FIRST_DELAY = 0.3  # la primera lectura necesita algo de tiempo para medir la CPU
+COLORS = {"warning": "#EBCB8B", "critical": "#BF616A"}
+TEXT = "\U000f0a07 Sistema"  # nf-md-monitor_dashboard
+
+
+def mark(text, state):
+    return f"<span color='{COLORS[state]}'>{text}</span>" if state else text
+
+
+def degrees(kind, value):
+    return "—" if value is None else mark(f"{value:.0f}°", level(kind, value))
+
+
+def waybar_json(s):
+    """Línea JSON para Waybar. text y tooltip van en marcado Pango."""
+    cpu, gpu, mem = s["cpu"], s["gpu"], s["memory"]
+    ram = 100 * mem["used"] / mem["total"]
+    states = [level("cpu_temp", cpu["temp"]), level("memory", ram)]
+    tip = [f"<b>{html.escape(cpu['name'])}</b>",
+           f"{cpu['usage']:.0f}% · {degrees('cpu_temp', cpu['temp'])}"]
+    if gpu:
+        states.append(level("gpu_temp", gpu["temp"]))
+        tip += [f"<b>{html.escape(gpu['name'])}</b>",
+                f"{gpu['usage']}% · {degrees('gpu_temp', gpu['temp'])}"]
+        if gpu["mem_total"]:
+            tip[-1] += f" · VRAM {gpu['mem_used'] / GIB:.1f} de {gpu['mem_total'] / GIB:.0f} GiB"
+    tip += ["<b>Memoria</b>", f"{mark(f'{ram:.0f}%', level('memory', ram))} · "
+            f"{mem['used'] / GIB:.1f} de {mem['total'] / GIB:.1f} GiB"]
+    worst = next((c for c in ("critical", "warning") if c in states), "")
+    return json.dumps({"text": mark(TEXT, worst), "tooltip": "\n".join(tip),
+                       "class": worst or "normal"}, ensure_ascii=False)
+
+
+def main(argv):
+    sampler, last = Sampler(), None
+    time.sleep(FIRST_DELAY)
+    while True:
+        line = waybar_json(sampler.sample())
+        if line != last:
+            try:
+                print(line, flush=True)
+            except BrokenPipeError:
+                # Waybar cerró la tubería (recarga o fin de sesión): salir sin ruido.
+                os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+                return 0
+            last = line
+        if "--once" in argv:
+            return 0
+        time.sleep(INTERVAL)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

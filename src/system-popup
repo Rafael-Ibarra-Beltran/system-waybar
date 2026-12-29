@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Panel de detalle del módulo system-waybar.
+
+Waybar lo abre con on-click. Es una superficie layer-shell (GTK4 + gtk4-layer-shell)
+transparente que cubre el monitor del cursor; solo se ve la tarjeta, debajo de la barra
+y a la altura del clic. Los demás monitores reciben una superficie transparente igual,
+sin teclado. Se cierra con un clic fuera de la tarjeta, en cualquier monitor (también
+sobre el propio módulo), o con Esc.
+
+Lee los datos por su cuenta (system_stats) una vez por segundo mientras está abierto.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from ctypes import CDLL
+
+try:
+    # gtk4-layer-shell tiene que cargarse antes que libwayland-client, es decir,
+    # antes de importar Gtk (ver linking.md de gtk4-layer-shell).
+    CDLL("libgtk4-layer-shell.so.0")
+except OSError:
+    sys.exit("system-popup: falta gtk4-layer-shell")
+
+import gi  # noqa: E402
+
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gtk4LayerShell", "1.0")
+from gi.repository import Gdk, GLib, Gtk, Pango  # noqa: E402
+from gi.repository import Gtk4LayerShell as LayerShell  # noqa: E402
+
+import system_stats as stats  # noqa: E402
+from system_stats import GIB, level  # noqa: E402
+
+APP_ID = "io.github.RafaelIbarraBeltran.SystemWaybar"
+GAP = 6          # px entre la barra y la tarjeta
+WIDTH = 330      # ancho fijo: la tarjeta se coloca una sola vez, al abrir
+FIRST_TICK = 250  # ms hasta la primera lectura, que necesita algo de tiempo para medir
+MONITOR = ["ghostty", "-e", "btop"]  # lo que abre el botón
+# Glifos nf-md-* de Nerd Fonts (el de la RAM, nf-fa-memory).
+CPU, GPU, RAM, DISK = "\U000f0ee0", "\U000f08ae", "\uefc5", "\U000f02ca"
+DOWN, UP = "\U000f0045", "\U000f005d"
+
+# Paleta Nord, la misma de la config de Waybar.
+CSS = """
+window.system-popup { background: transparent; }
+/* Una ventana vacía y 100 % transparente no llega a tener buffer y Hyprland no la
+   muestra, así que no recibiría clics: se le da un alfa imperceptible. */
+window.system-popup-catcher { background-color: rgba(0, 0, 0, 0.004); }
+.card {
+    background-color: #2E3440;
+    color: #ECEFF4;
+    border: 1px solid #4C566A;
+    border-radius: 10px;
+    padding: 12px 16px;
+}
+.card, .card button { font-family: "Noto Sans", "JetBrainsMono Nerd Font", sans-serif; }
+.card .title { font-weight: 600; font-size: 1.1em; }
+.card .usage { font-weight: 300; font-size: 2.6em; }
+.card .icon { font-family: "JetBrainsMono Nerd Font"; font-size: 1.3em; color: #88C0D0; }
+.card .dim { opacity: 0.7; }
+.card .warning { color: #EBCB8B; }
+.card .critical { color: #BF616A; }
+/* Todo explícito, para que el tema de ~/.config/gtk-4.0 no cambie las barras. */
+.card progressbar { padding: 0; min-width: 0; min-height: 0; }
+.card progressbar > trough {
+    min-width: 6px;
+    min-height: 6px;
+    padding: 0;
+    background: #3B4252;
+    border: none;
+    border-radius: 3px;
+    box-shadow: none;
+}
+.card progressbar > trough > progress {
+    /* GTK le da a progress este mínimo como grosor: con 0 no se vería. */
+    min-width: 6px;
+    min-height: 6px;
+    margin: 0;
+    background: #88C0D0;
+    border: none;
+    border-radius: 3px;
+    box-shadow: none;
+}
+.card progressbar.vertical > trough { min-height: 28px; }
+.card progressbar.vertical > trough > progress { min-height: 0; }
+.card progressbar.horizontal > trough > progress { min-width: 0; }
+.card progressbar > trough > progress.empty { background: transparent; }
+.card progressbar.warning > trough > progress { background: #EBCB8B; }
+.card progressbar.critical > trough > progress { background: #BF616A; }
+.card separator { background-color: #434C5E; margin: 6px 0; min-height: 1px; }
+.card button {
+    margin-top: 6px;
+    padding: 4px 12px;
+    color: #ECEFF4;
+    background-color: #3B4252;
+    background-image: none;
+    border: 1px solid #4C566A;
+    border-radius: 6px;
+    box-shadow: none;
+    outline: none;
+}
+.card button:hover { background-color: #434C5E; }
+.card button:active { background-color: #4C566A; }
+"""
+
+
+def hyprctl(what):
+    try:
+        out = subprocess.run(["hyprctl", what, "-j"], capture_output=True, text=True,
+                             timeout=2).stdout
+        return json.loads(out)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return None
+
+
+def placement():
+    """Monitor bajo el cursor y dónde va la tarjeta, según Hyprland. None si no se sabe.
+
+    Devuelve (conector, x del cursor en el monitor, ancho, alto, reservado arriba,
+    reservado abajo, cursor en la mitad de abajo).
+    """
+    cur, mons = hyprctl("cursorpos"), hyprctl("monitors")
+    if not isinstance(cur, dict) or not isinstance(mons, list):
+        return None
+    for m in mons:
+        try:
+            scale = m.get("scale") or 1
+            w, h = m["width"] / scale, m["height"] / scale
+            if m["x"] <= cur["x"] < m["x"] + w and m["y"] <= cur["y"] < m["y"] + h:
+                left, top, right, bottom = m.get("reserved") or (0, 0, 0, 0)
+                return (m["name"], cur["x"] - m["x"], w, h, top, bottom,
+                        cur["y"] - m["y"] > h / 2)
+        except (KeyError, TypeError, ValueError):
+            continue
+    return None
+
+
+def gib(used, total):
+    return f"{used / GIB:.1f} / {total / GIB:.1f} GiB" if total < 100 * GIB else \
+        f"{used / GIB:.0f} / {total / GIB:.0f} GiB"
+
+
+def rate(value):
+    """Velocidad de red en unidades decimales, como las de los planes de internet."""
+    if value is None:
+        return "—"
+    return f"{value / 1e6:.1f} MB/s" if value >= 1e6 else f"{value / 1e3:.0f} kB/s"
+
+
+def duration(seconds):
+    minutes = int(seconds // 60)
+    days, hours, minutes = minutes // 1440, minutes // 60 % 24, minutes % 60
+    if days:
+        return f"{days} d {hours} h"
+    return f"{hours} h {minutes} min" if hours else f"{minutes} min"
+
+
+def known(value, text):
+    """text con el valor puesto, o una raya si no se pudo leer."""
+    return "—" if value is None else text.format(value)
+
+
+def label(text="", *classes, xalign=0.0, **props):
+    return Gtk.Label(label=text, xalign=xalign, css_classes=list(classes), **props)
+
+
+def set_level(widget, state):
+    for name in ("warning", "critical"):
+        (widget.add_css_class if name == state else widget.remove_css_class)(name)
+
+
+class Meter:
+    """Fila con nombre, barra y cantidad."""
+
+    def __init__(self, grid, row, name, groups):
+        self.bar = Gtk.ProgressBar(hexpand=True, valign=Gtk.Align.CENTER)
+        self.value = label("", "dim", xalign=1.0)
+        # Ancho máximo: un punto de montaje largo no debe ensanchar la tarjeta.
+        title = label(name, max_width_chars=10, ellipsize=Pango.EllipsizeMode.MIDDLE,
+                      tooltip_text=name)
+        grid.attach(title, 0, row, 1, 1)
+        for group, widget in zip(groups, (title, self.value)):
+            group.add_widget(widget)
+        grid.attach(self.bar, 1, row, 1, 1)
+        grid.attach(self.value, 2, row, 1, 1)
+
+    def set(self, used, total, kind=None):
+        part = used / total if total else 0.0
+        self.bar.set_fraction(min(1.0, part))
+        self.value.set_text(gib(used, total))
+        set_level(self.bar, level(kind, 100 * part) if kind else "")
+
+
+class Chip:
+    """Cabecera de CPU o GPU: ícono, nombre y temperatura; debajo, el uso y dos datos."""
+
+    def __init__(self, card, icon, name):
+        head, self.name, self.temp = header(icon, name)
+        card.append(head)
+        body = Gtk.Box(spacing=16)
+        # Ancho para "100%", así los datos de al lado no se mueven.
+        self.usage = label("—", "usage", width_chars=4)
+        self.first, self.second = label("", "dim"), label("", "dim")
+        lines = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
+        lines.append(self.first)
+        lines.append(self.second)
+        body.append(self.usage)
+        body.append(lines)
+        card.append(body)
+
+    def set(self, kind, usage, temp, first, second):
+        self.usage.set_text(f"{usage:.0f}%")
+        self.temp.set_text(known(temp, "{:.0f}°"))
+        set_level(self.temp, level(kind, temp))
+        self.first.set_text(first)
+        self.second.set_text(second)
+
+
+def header(icon, name):
+    """(fila, etiqueta del nombre, etiqueta del dato de la derecha)."""
+    box = Gtk.Box(spacing=4)
+    title, right = label(name, "title", hexpand=True), label("", "title")
+    # Dos caracteres de ancho: algunos glifos se dibujan más anchos de lo que miden.
+    for widget in (label(icon, "icon", width_chars=2), title, right):
+        box.append(widget)
+    return box, title, right
+
+
+def meters():
+    return Gtk.Grid(column_spacing=10, row_spacing=4)
+
+
+class Popup(Gtk.Application):
+    def __init__(self):
+        super().__init__(application_id=APP_ID)
+        self.win = None
+        self.sampler = stats.Sampler()
+
+    def do_activate(self):
+        if self.win is not None:
+            # Otro clic en el módulo con el panel abierto: se cierra, como en Plasma.
+            self.quit()
+            return
+
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CSS)
+        # Por encima de ~/.config/gtk-4.0/gtk.css: un tema puesto ahí taparía los colores
+        # de las barras.
+        Gtk.StyleContext.add_provider_for_display(
+            Gdk.Display.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_USER + 1)
+
+        win = self.win = Gtk.Window(application=self, css_classes=["system-popup"])
+        LayerShell.init_for_window(win)
+        LayerShell.set_namespace(win, "system-popup")
+        LayerShell.set_layer(win, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(win, LayerShell.KeyboardMode.EXCLUSIVE)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(win, edge, True)
+
+        card = self.card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4,
+                                   css_classes=["card"])
+        card.set_size_request(WIDTH, -1)
+        self.build(card)
+        win.set_child(card)
+        self.render_slow()
+
+        place = placement()
+        if place is None:
+            # Sin datos de Hyprland: arriba a la derecha, sin tapar la barra.
+            card.set_halign(Gtk.Align.END)
+            card.set_valign(Gtk.Align.START)
+            card.set_margin_end(GAP)
+            card.set_margin_top(GAP)
+        else:
+            name, x, width, height, top, bottom, lower_half = place
+            monitors = Gdk.Display.get_default().get_monitors()
+            for i in range(monitors.get_n_items()):
+                if monitors.get_item(i).get_connector() == name:
+                    LayerShell.set_monitor(win, monitors.get_item(i))
+                else:
+                    self.add_catcher(monitors.get_item(i))
+            # Cubre también la barra, para que un clic en ella cierre el panel.
+            LayerShell.set_exclusive_zone(win, -1)
+            card_w = card.measure(Gtk.Orientation.HORIZONTAL, -1)[1]
+            card.set_halign(Gtk.Align.START)
+            card.set_margin_start(int(max(GAP, min(x - card_w / 2, width - card_w - GAP))))
+            if lower_half:  # barra abajo: la tarjeta va encima
+                card.set_valign(Gtk.Align.END)
+                card.set_margin_bottom(int(bottom + GAP))
+            else:
+                card.set_valign(Gtk.Align.START)
+                card.set_margin_top(int(top + GAP))
+
+        click = Gtk.GestureClick()
+        click.connect("pressed", self.on_press)
+        win.add_controller(click)
+        keys = Gtk.EventControllerKey(propagation_phase=Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key)
+        win.add_controller(keys)
+        GLib.timeout_add(FIRST_TICK, self.first_tick)
+        win.present()
+
+    def build(self, card):
+        """Crea los widgets una sola vez; tick() pone los datos."""
+        # Mismo ancho de columnas en todas las secciones, para que las barras queden alineadas.
+        groups = [Gtk.SizeGroup(mode=Gtk.SizeGroupMode.HORIZONTAL) for _ in range(2)]
+        self.cpu = Chip(card, CPU, self.sampler.cpu_name)
+        threads = Gtk.Box(spacing=4, homogeneous=True, margin_top=2,
+                          tooltip_text="Uso de cada hilo")
+        self.threads = [Gtk.ProgressBar(orientation=Gtk.Orientation.VERTICAL, inverted=True,
+                                        halign=Gtk.Align.CENTER)
+                        for _ in stats.cpu_times()[1:]]
+        for bar in self.threads:
+            threads.append(bar)
+        card.append(threads)
+        card.append(Gtk.Separator())
+
+        self.gpu = None
+        if self.sampler.gpu.read():
+            self.gpu = Chip(card, GPU, self.sampler.gpu.name)
+            grid = meters()
+            self.vram = Meter(grid, 0, "VRAM", groups)
+            card.append(grid)
+            card.append(Gtk.Separator())
+
+        card.append(header(RAM, "Memoria")[0])
+        grid = meters()
+        self.ram, self.swap = Meter(grid, 0, "RAM", groups), None
+        if stats.memory()["swap_total"]:
+            self.swap = Meter(grid, 1, "Swap", groups)
+        card.append(grid)
+        card.append(Gtk.Separator())
+
+        head, _, self.ssd_temp = header(DISK, "Discos")
+        card.append(head)
+        grid = meters()
+        self.disks = {mount: Meter(grid, row, mount, groups)
+                      for row, (mount, _, _) in enumerate(stats.disks())}
+        card.append(grid)
+        card.append(Gtk.Separator())
+
+        foot = Gtk.Box(spacing=16)
+        self.down, self.up = label("", "dim"), label("", "dim")
+        foot.append(self.down)
+        foot.append(self.up)
+        card.append(foot)
+
+        foot = Gtk.Box()
+        # Sin foco, para que no quede un borde de foco al abrir.
+        button = Gtk.Button(label="Abrir btop", can_focus=False)
+        button.connect("clicked", lambda *_: self.open_monitor())
+        # El mismo margen superior que el botón, para que queden a la misma altura.
+        self.uptime = label("", "dim", xalign=1.0, hexpand=True, margin_top=6)
+        foot.append(button)
+        foot.append(self.uptime)
+        card.append(foot)
+
+    def add_catcher(self, monitor):
+        """Superficie transparente en otro monitor: un clic en él también cierra el panel."""
+        catcher = Gtk.Window(application=self, css_classes=["system-popup-catcher"])
+        LayerShell.init_for_window(catcher)
+        LayerShell.set_namespace(catcher, LayerShell.get_namespace(self.win))
+        LayerShell.set_layer(catcher, LayerShell.Layer.OVERLAY)
+        LayerShell.set_keyboard_mode(catcher, LayerShell.KeyboardMode.NONE)
+        LayerShell.set_monitor(catcher, monitor)
+        LayerShell.set_exclusive_zone(catcher, -1)
+        for edge in (LayerShell.Edge.TOP, LayerShell.Edge.BOTTOM,
+                     LayerShell.Edge.LEFT, LayerShell.Edge.RIGHT):
+            LayerShell.set_anchor(catcher, edge, True)
+        click = Gtk.GestureClick()
+        click.connect("pressed", lambda *_: self.quit())
+        catcher.add_controller(click)
+        catcher.present()
+
+    def on_press(self, gesture, n_press, x, y):
+        target = self.win.pick(x, y, Gtk.PickFlags.DEFAULT)
+        if target is None or not (target == self.card or target.is_ancestor(self.card)):
+            self.quit()
+
+    def on_key(self, controller, keyval, keycode, state):
+        if keyval == Gdk.KEY_Escape:
+            self.quit()
+            return True
+        return False
+
+    def open_monitor(self):
+        try:
+            subprocess.Popen(MONITOR, start_new_session=True, stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError as e:
+            print(f"system-popup: {e}", file=sys.stderr)
+        self.quit()
+
+    def first_tick(self):
+        self.tick()
+        GLib.timeout_add_seconds(1, self.tick)
+        return GLib.SOURCE_REMOVE
+
+    def tick(self):
+        s = self.sampler.sample()
+        cpu, gpu, mem = s["cpu"], s["gpu"], s["memory"]
+        self.cpu.set("cpu_temp", cpu["usage"], cpu["temp"],
+                     known(stats.cpu_freq(), "{:.1f} GHz"),
+                     f"Carga {os.getloadavg()[0]:.1f}")
+        for bar, usage in zip(self.threads, cpu["threads"]):
+            bar.set_fraction(usage / 100)
+        if self.gpu and gpu:
+            self.gpu.set("gpu_temp", gpu["usage"], gpu["temp"],
+                         known(gpu["power"], "{:.0f} W")
+                         + known(gpu["power_limit"], " de {:.0f} W"),
+                         "Ventilador " + known(gpu["fan"], "{}%"))
+            self.vram.set(gpu["mem_used"] or 0, gpu["mem_total"] or 0)
+        self.ram.set(mem["used"], mem["total"], "memory")
+        if self.swap:
+            self.swap.set(mem["swap_used"], mem["swap_total"])
+        self.down.set_text(f"{DOWN} {rate(s['down'])}")
+        self.up.set_text(f"{UP} {rate(s['up'])}")
+        self.render_slow()
+        return GLib.SOURCE_CONTINUE
+
+    def render_slow(self):
+        """Lo que no depende de la lectura anterior: sirve también antes del primer tick."""
+        for mount, used, total in stats.disks():
+            if mount in self.disks:
+                self.disks[mount].set(used, total, "disk")
+        temp = stats.hwmon_temp("nvme")
+        self.ssd_temp.set_text("" if temp is None else f"NVMe {temp:.0f}°")
+        set_level(self.ssd_temp, level("ssd_temp", temp))
+        self.uptime.set_text(f"Encendido {duration(stats.uptime())}")
+
+
+if __name__ == "__main__":
+    sys.exit(Popup().run(None))

@@ -1,0 +1,9 @@
+/* Estilos opcionales para ~/.config/waybar/style.css.
+ * El módulo lleva la clase normal, warning o critical según el peor valor; el texto ya
+ * sale en amarillo o rojo sin CSS. */
+#custom-system {
+    padding: 0 10px;
+    margin: 3px 2px;
+    background: #3B4252;
+    border-radius: 6px;
+}
